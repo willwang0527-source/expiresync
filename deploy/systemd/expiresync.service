@@ -1,0 +1,41 @@
+[Unit]
+Description=vePFS File Expiry Backup to TOS
+Documentation=https://github.com/expiresync-tos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=expiresync
+Group=expiresync
+
+# Path to the compiled binary
+ExecStart=/usr/local/bin/expiresync -config /etc/expiresync/config.yaml
+
+# Restart on failure with a short delay
+Restart=on-failure
+RestartSec=10s
+
+# Pass TOS credentials via environment (never store them in config.yaml)
+EnvironmentFile=-/etc/expiresync/env
+
+# Give the process time to finish an in-progress backup on shutdown
+TimeoutStopSec=300
+
+# Working directory — state.db is created here by default
+WorkingDirectory=/usr/local/bin
+
+# Logging: journal captures stdout/stderr automatically
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=expiresync
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /var/log/expiresync
+# vePFS mount must be listed here if ProtectSystem=strict is used:
+ReadOnlyPaths=/mnt/vepfs
+
+[Install]
+WantedBy=multi-user.target

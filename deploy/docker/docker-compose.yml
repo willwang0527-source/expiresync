@@ -1,0 +1,41 @@
+version: "3.9"
+
+services:
+  expiresync:
+    build:
+      context: ../..          # repo root
+      dockerfile: deploy/docker/Dockerfile
+    image: expiresync:latest
+    container_name: expiresync
+    restart: unless-stopped
+
+    environment:
+      # TOS credentials — supply via a .env file or shell environment,
+      # never hard-code secrets here.
+      TOS_ACCESS_KEY: "${TOS_ACCESS_KEY}"
+      TOS_SECRET_KEY: "${TOS_SECRET_KEY}"
+
+    volumes:
+      # Configuration file (read-only inside the container)
+      - /etc/expiresync:/config:ro
+      # SQLite state database (persistent across restarts)
+      - /var/lib/expiresync:/data
+      # vePFS mount point (read-only; the service only reads files to upload)
+      - /mnt/vepfs:/mnt/vepfs:ro
+
+    # The config.yaml state_db should point to /data/state.db so it lands
+    # in the persistent volume above.
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+    # Health-check: verify the binary is present and executable.
+    healthcheck:
+      test: ["/usr/local/bin/expiresync", "--help"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -1,0 +1,88 @@
+# expiresync configuration example
+# Copy this file to config.yaml and fill in your values.
+# Sensitive fields support ${ENV_VAR} substitution.
+
+storage:
+  # Backend type: "tos" (Volcengine TOS) or "s3" (S3-compatible: Ceph RGW, MinIO, Aliyun OSS)
+  type: "tos"
+
+  # Service endpoint.
+  #   TOS:         "tos-cn-beijing.volces.com"
+  #   Ceph RGW:    "http://ceph-rgw.local:7480"
+  #   MinIO:       "http://minio.local:9000"
+  #   Aliyun OSS:  "https://oss-cn-hangzhou.aliyuncs.com"
+  endpoint: "tos-cn-beijing.volces.com"
+
+  # Region identifier.
+  region: "cn-beijing"
+
+  # Credentials — use environment variable substitution to avoid storing secrets.
+  access_key: "${STORAGE_ACCESS_KEY}"
+  secret_key: "${STORAGE_SECRET_KEY}"
+
+  # Target bucket name.
+  bucket: "my-backup-bucket"
+
+  # Path-style addressing (S3 only). Required for Ceph RGW and MinIO.
+  # Set to false (default) for virtual-hosted style (AWS, Aliyun OSS, TOS).
+  path_style: false
+
+scan:
+  # Cron expression (5 or 6 fields) or robfig shorthand:
+  #   "0 2 * * *"   — every day at 02:00
+  #   "@every 6h"   — every 6 hours
+  #   "@daily"      — once a day at midnight
+  schedule: "0 2 * * *"
+
+  # Number of goroutines used for concurrent directory traversal.
+  scan_concurrency: 8
+
+  # Number of goroutines used for concurrent uploads.
+  upload_concurrency: 4
+
+  # Capacity of the bounded channel between scanner and uploader.
+  queue_size: 1000
+
+  # Enable incremental mode: files already backed up at the same mtime are skipped.
+  incremental: true
+
+  # Path to the SQLite state database.
+  # Created automatically in the current working directory if not specified.
+  state_db: "expiresync-state.db"
+
+directories:
+  # ── Example 1: log files, delete after backup ──────────────────────────────
+  - path: "/mnt/vepfs/logs"
+    expire_days: 30
+    delete_after_backup: true
+    # Which timestamp to use for expiry check: "mtime" (default), "atime", or "ctime".
+    time_field: "mtime"
+    # Object key prefix. Relative path is appended.
+    # e.g. /mnt/vepfs/logs/app/2024/01/app.log → backup/logs/app/2024/01/app.log
+    prefix: "backup/logs"
+    max_depth: 0
+    exclude_files:
+      - "*.tmp"
+      - "*.partial"
+      - ".DS_Store"
+    exclude_dirs:
+      - ".git"
+      - "tmp_*"
+
+  # ── Example 2: archive data, keep source ───────────────────────────────────
+  - path: "/mnt/vepfs/data/archive"
+    expire_days: 90
+    delete_after_backup: false
+    # Empty prefix: original absolute path (minus leading slash) is used as key.
+    prefix: ""
+    max_depth: 5
+    exclude_files: []
+    exclude_dirs: []
+
+logging:
+  # Log level: debug | info | warn | error
+  level: "info"
+  # Output destination: "stdout" or an absolute file path.
+  output: "stdout"
+  # Log format: "json" (structured) or "text".
+  format: "json"
