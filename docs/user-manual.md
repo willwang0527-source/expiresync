@@ -7,9 +7,10 @@
 - [3. 安装部署](#3-安装部署)
 - [4. 配置说明](#4-配置说明)
 - [5. 运行模式](#5-运行模式)
-- [6. 日志与监控](#6-日志与监控)
-- [7. 常见问题](#7-常见问题)
-- [8. 版本历史](#8-版本历史)
+- [6. Web UI](#6-web-ui)
+- [7. 日志与监控](#7-日志与监控)
+- [8. 常见问题](#8-常见问题)
+- [9. 版本历史](#9-版本历史)
 
 ---
 
@@ -24,6 +25,7 @@ expiresync 是一个文件过期扫描与对象存储备份工具，定期扫描
 - 增量模式：已备份未修改的文件不重复上传
 - 支持火山引擎 TOS 和 S3 兼容协议（Ceph RGW、MinIO、阿里云 OSS）
 - dry-run 模式：先预览再执行
+- 内嵌 Web UI：Dashboard、文件列表、日志查看、手动启停任务
 
 ---
 
@@ -34,9 +36,9 @@ expiresync 是一个文件过期扫描与对象存储备份工具，定期扫描
 | 操作系统 | Linux x86_64（ECS 部署） |
 | 文件系统 | vePFS / WekaFS / 任何 NFS 挂载目录 |
 | 对象存储 | 火山引擎 TOS 或 S3 兼容存储（Ceph RGW、MinIO、阿里云 OSS） |
-| 磁盘空间 | 二进制 13MB + 状态数据库（按文件数增长，百万文件约 100MB） |
+| 磁盘空间 | 二进制 14MB + 状态数据库（按文件数增长，百万文件约 100MB） |
 | 内存 | 最低 64MB，推荐 256MB+ |
-| 网络 | ECS 能访问对象存储 endpoint |
+| 网络 | ECS 能访问对象存储 endpoint；Web UI 需浏览器能访问 ECS |
 
 ---
 
@@ -44,10 +46,10 @@ expiresync 是一个文件过期扫描与对象存储备份工具，定期扫描
 
 ### 3.1 获取安装包
 
-将 `expiresync-deploy-v1.2.tar.gz` 上传到 ECS：
+将 `expiresync-deploy-v1.5.tar.gz` 上传到 ECS：
 
 ```bash
-scp expiresync-deploy-v1.2.tar.gz root@10.0.1.100:/tmp/
+scp expiresync-deploy-v1.5.tar.gz root@10.0.1.100:/tmp/
 ```
 
 ### 3.2 解压安装
@@ -60,10 +62,10 @@ mkdir -p /opt/expiresync
 cd /opt/expiresync
 
 # 解压
-tar -xzf /tmp/expiresync-deploy-v1.2.tar.gz
+tar -xzf /tmp/expiresync-deploy-v1.5.tar.gz
 
 # 重命名二进制文件
-mv expiresync-linux-v1.2 expiresync
+mv expiresync-linux-v1.5 expiresync
 
 # 赋予执行权限
 chmod +x expiresync
@@ -82,6 +84,8 @@ Usage of ./expiresync:
     	scan and list files that would be backed up, without uploading or deleting
   -run-once
     	run one backup cycle immediately and exit
+  -web string
+    	start web UI on this address (e.g. :8080)
 ```
 
 ### 3.3 编写配置文件
@@ -203,12 +207,12 @@ storage:
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `schedule` | string | 必填 | cron 表达式或 `@every 1h`、`@daily` |
+| `schedule` | string | 必填 | cron 表达式（5 或 6 字段）或 `@every 1h`、`@daily` |
 | `scan_concurrency` | int | 8 | 目录扫描并发数 |
 | `upload_concurrency` | int | 4 | 文件上传并发数 |
 | `queue_size` | int | 1000 | 扫描与上传之间的缓冲队列容量 |
 | `incremental` | bool | false | 开启增量模式，跳过已备份文件 |
-| `state_db` | string | `expiresync-state.db` | SQLite 状态库路径 |
+| `state_db` | string | `expiresync-state.db` | SQLite 状态库路径（自动创建） |
 
 #### directories 段（数组，每项独立配置）
 
@@ -219,7 +223,7 @@ storage:
 | `time_field` | string | `"mtime"` | 时间基准：`mtime`、`atime`、`ctime` |
 | `delete_after_backup` | bool | false | 备份成功后是否删除源文件 |
 | `prefix` | string | `""` | 对象存储 key 前缀，空则保持原路径 |
-| `max_depth` | int | 0 | 最大递归深度，0 不限 |
+| `max_depth` | int | 0 | 最大递归深度，0 表示不限制 |
 | `exclude_files` | []string | [] | 文件名 glob 排除规则 |
 | `exclude_dirs` | []string | [] | 目录名 glob 排除规则 |
 
@@ -276,11 +280,6 @@ cd /opt/expiresync
   /mnt/vepfs/data/archive/model-v3.tar.gz                        2.30 GB  mtime=2025-03-10
 
 ──────────────────────────────────────────────────────────────
-[dry-run] Summary per directory:
-  /mnt/vepfs/logs                                     files: 45  size: 1.2 GB  will_delete: 45
-  /mnt/vepfs/data                                     files: 3   size: 5.8 GB  will_delete: 0
-
-──────────────────────────────────────────────────────────────
 [dry-run] Total files:       48
 [dry-run] Total size:        7.0 GB
 [dry-run] Will delete:       45
@@ -298,43 +297,51 @@ cd /opt/expiresync
 **运行效果（日志输出）：**
 
 ```json
-{"time":"2026-06-24T02:00:01Z","level":"INFO","msg":"expiresync starting","config":"config.yaml","storage_type":"s3"}
-{"time":"2026-06-24T02:00:01Z","level":"INFO","msg":"run-once mode: executing single backup cycle"}
-{"time":"2026-06-24T02:00:01Z","level":"INFO","msg":"engine: run started"}
-{"time":"2026-06-24T02:00:01Z","level":"INFO","msg":"uploader: uploading","file":"/mnt/vepfs/logs/app/2024-12-01.log","size":15938560,"key":"backup/logs/app/2024-12-01.log"}
-{"time":"2026-06-24T02:00:02Z","level":"INFO","msg":"uploader: backed up","file":"/mnt/vepfs/logs/app/2024-12-01.log","size":15938560,"key":"backup/logs/app/2024-12-01.log","mtime":"2024-12-01T10:30:00Z","etag":"\"a1b2c3d4e5f6...\""}
-{"time":"2026-06-24T02:00:02Z","level":"INFO","msg":"uploader: deleted source file","file":"/mnt/vepfs/logs/app/2024-12-01.log"}
+{"time":"2026-06-25T02:00:01Z","level":"INFO","msg":"expiresync starting","config":"config.yaml","storage_type":"s3"}
+{"time":"2026-06-25T02:00:01Z","level":"INFO","msg":"run-once mode: executing single backup cycle"}
+{"time":"2026-06-25T02:00:01Z","level":"INFO","msg":"engine: run started"}
+{"time":"2026-06-25T02:00:01Z","level":"INFO","msg":"uploader: uploading","file":"/mnt/vepfs/logs/app/2024-12-01.log","size":15938560,"key":"backup/logs/app/2024-12-01.log"}
+{"time":"2026-06-25T02:00:02Z","level":"INFO","msg":"uploader: backed up","file":"/mnt/vepfs/logs/app/2024-12-01.log","size":15938560,"key":"backup/logs/app/2024-12-01.log","mtime":"2024-12-01T10:30:00Z","etag":"\"a1b2c3d4e5f6...\""}
+{"time":"2026-06-25T02:00:02Z","level":"INFO","msg":"uploader: deleted source file","file":"/mnt/vepfs/logs/app/2024-12-01.log"}
 ```
 
 **大文件分片上传效果：**
 
 ```json
-{"time":"...","level":"INFO","msg":"uploader: uploading","file":"/mnt/vepfs/data/model.tar.gz","size":5860276058,"key":"backup/data/model.tar.gz"}
-{"time":"...","level":"INFO","msg":"storage/s3: multipart upload starting","key":"backup/data/model.tar.gz","size_bytes":5860276058,"size_human":"5.46 GB","total_parts":183}
-{"time":"...","level":"INFO","msg":"storage/s3: part uploaded","key":"backup/data/model.tar.gz","part":1,"total_parts":183,"progress":"0.5%","speed":"85.3 MB/s"}
-{"time":"...","level":"INFO","msg":"storage/s3: part uploaded","key":"backup/data/model.tar.gz","part":2,"total_parts":183,"progress":"1.1%","speed":"92.1 MB/s"}
+{"level":"INFO","msg":"storage/s3: multipart upload starting","key":"backup/data/model.tar.gz","size_bytes":5860276058,"size_human":"5.46 GB","total_parts":183}
+{"level":"INFO","msg":"storage/s3: part uploaded","key":"backup/data/model.tar.gz","part":1,"total_parts":183,"progress":"0.5%","speed":"85.3 MB/s"}
+{"level":"INFO","msg":"storage/s3: part uploaded","key":"backup/data/model.tar.gz","part":2,"total_parts":183,"progress":"1.1%","speed":"92.1 MB/s"}
 ...
-{"time":"...","level":"INFO","msg":"storage/s3: part uploaded","key":"backup/data/model.tar.gz","part":183,"total_parts":183,"progress":"100.0%","speed":"88.7 MB/s"}
-{"time":"...","level":"INFO","msg":"storage/s3: multipart upload completing","key":"backup/data/model.tar.gz","total_time":"1m5s","avg_speed":"87.2 MB/s"}
-{"time":"...","level":"INFO","msg":"uploader: backed up","file":"/mnt/vepfs/data/model.tar.gz","size":5860276058,"key":"backup/data/model.tar.gz","etag":"\"...\""}
+{"level":"INFO","msg":"storage/s3: multipart upload completing","key":"backup/data/model.tar.gz","total_time":"1m5s","avg_speed":"87.2 MB/s"}
 ```
 
 **任务完成汇总：**
 
 ```json
-{"time":"...","level":"INFO","msg":"engine: run completed","duration":65000000000,"uploaded_files":48,"uploaded_bytes":7516192768,"deleted_files":45,"failed_files":0,"skipped_files":0}
-{"time":"...","level":"INFO","msg":"run-once mode: done"}
+{"level":"INFO","msg":"engine: run completed","duration":"1m5s","uploaded_files":48,"uploaded_bytes":7516192768,"deleted_files":45,"failed_files":0,"skipped_files":0}
 ```
 
-### 5.3 定时服务模式（常驻后台）
+### 5.3 Web 模式（推荐日常使用）
 
-按计划自动执行，适合生产环境长期运行：
+启动 Web UI + 定时调度，通过浏览器管理：
 
 ```bash
-# 方式 A：直接前台运行（测试用）
-./expiresync -config config.yaml
+./expiresync -config config.yaml -web :8080
+```
 
-# 方式 B：systemd 服务（推荐生产环境）
+浏览器访问 `http://<ECS_IP>:8080`，详见第 6 节。
+
+### 5.4 定时服务模式（CLI，无 Web）
+
+仅按 cron 计划执行，不启动 Web 界面：
+
+```bash
+./expiresync -config config.yaml
+```
+
+### 5.5 systemd 服务部署
+
+```bash
 cp deploy/systemd/expiresync.service /etc/systemd/system/
 
 # 修改 service 文件中的路径
@@ -343,36 +350,79 @@ sed -i 's|-config /etc/expiresync/config.yaml|-config /opt/expiresync/config.yam
 sed -i 's|WorkingDirectory=.*|WorkingDirectory=/opt/expiresync|' /etc/systemd/system/expiresync.service
 sed -i '/EnvironmentFile/d' /etc/systemd/system/expiresync.service
 
-# 启动服务
+# 如果要启用 Web UI，在 ExecStart 行末尾加上 -web :8080
+# sed -i 's|config.yaml|config.yaml -web :8080|' /etc/systemd/system/expiresync.service
+
 systemctl daemon-reload
 systemctl enable expiresync
 systemctl start expiresync
 ```
 
-**验证服务状态：**
+### 5.6 模式优先级
 
-```bash
-systemctl status expiresync
-```
-
-**输出示例：**
+同时传多个 flag 时的优先级：
 
 ```
-● expiresync.service - vePFS File Expiry Backup to TOS
-     Loaded: loaded (/etc/systemd/system/expiresync.service; enabled)
-     Active: active (running) since Tue 2026-06-24 14:30:00 CST; 2h ago
-   Main PID: 12345 (expiresync)
-      Tasks: 5 (limit: 4096)
-     Memory: 48.2M
-     CGroup: /system.slice/expiresync.service
-             └─12345 /opt/expiresync/expiresync -config /opt/expiresync/config.yaml
+-dry-run  >  -run-once  >  -web  >  默认 cron 模式
 ```
 
 ---
 
-## 6. 日志与监控
+## 6. Web UI
 
-### 6.1 查看日志
+### 6.1 启动方式
+
+```bash
+./expiresync -config config.yaml -web :8080
+```
+
+浏览器访问 `http://<ECS_IP>:8080`
+
+### 6.2 Dashboard 页面
+
+显示内容：
+- 已备份文件数 / 已删除文件数
+- 上次执行时间和耗时
+- 实时传输进度条（文件名、大小、百分比）
+- 操作按钮
+
+操作按钮：
+| 按钮 | 功能 |
+|------|------|
+| Run Now | 立即触发一次备份（不影响 cron 计划） |
+| Stop | 停止当前正在进行的任务 |
+| Dry-Run | 预览待备份文件（结果显示在 Files 页） |
+| Pause/Resume Schedule | 暂停或恢复自动定时调度 |
+
+### 6.3 Files 页面
+
+- 浏览所有已备份文件记录
+- 显示源路径、对象 Key、文件大小、备份时间、状态
+- 支持分页浏览
+- Dry-Run 结果也显示在此页面
+
+### 6.4 Config 页面
+
+- 查看当前运行的完整配置（JSON 格式）
+- 当前为只读模式
+
+### 6.5 Logs 页面
+
+- 通过 SSE（Server-Sent Events）实时推送日志
+- 自动着色：INFO（蓝）、WARN（黄）、ERROR（红）
+- 自动滚动开关
+- 保留最近 500 行
+
+> **注意：** 无论 `logging.output` 配置为 stdout 还是文件路径，Web Logs 页面都能正常显示日志。
+
+---
+
+## 7. 日志与监控
+
+### 7.1 查看日志
+
+**通过 Web UI：**
+访问 Web 界面的 Logs 标签页即可实时查看。
 
 **日志输出到文件时：**
 
@@ -390,17 +440,11 @@ grep 'engine: run completed' /var/log/expiresync.log
 **日志输出到 stdout 且使用 systemd 时：**
 
 ```bash
-# 实时查看
 journalctl -u expiresync -f
-
-# 查看今天的日志
 journalctl -u expiresync --since today
-
-# 查看最近 50 行
-journalctl -u expiresync -n 50
 ```
 
-### 6.2 关键日志事件
+### 7.2 关键日志事件
 
 | 日志消息 | 含义 |
 |---------|------|
@@ -412,11 +456,11 @@ journalctl -u expiresync -n 50
 | `uploader: upload failed` | 上传失败（已重试 3 次） |
 | `engine: run completed` | 本次备份完成，含统计数据 |
 
-### 6.3 run completed 统计字段
+### 7.3 run completed 统计字段
 
 ```json
 {
-  "duration": 65000000000,     // 本次耗时（纳秒）
+  "duration": "1m5s",          // 本次耗时
   "uploaded_files": 48,        // 成功上传文件数
   "uploaded_bytes": 7516192768,// 上传总字节数
   "deleted_files": 45,         // 删除的源文件数
@@ -427,7 +471,7 @@ journalctl -u expiresync -n 50
 
 ---
 
-## 7. 常见问题
+## 8. 常见问题
 
 ### Q: 程序异常退出后重新启动，会不会重复上传？
 
@@ -436,6 +480,10 @@ journalctl -u expiresync -n 50
 ### Q: 上传到一半断了，半成品文件会残留在对象存储吗？
 
 不会。分片上传失败时会自动调用 AbortMultipartUpload 清理已上传的分片。
+
+### Q: Ctrl+C 后程序卡住？
+
+v1.5 已修复。Ctrl+C 后最多等 5 秒自动退出。如果仍卡住，再按一次 Ctrl+C 强制终止。
 
 ### Q: 如何修改已部署的配置？
 
@@ -461,7 +509,7 @@ directories:
     exclude_dirs: []
 ```
 
-修改后重启服务或下次 cron 触发时生效。
+修改后重启服务。
 
 ### Q: 如何清空状态数据库重新全量备份？
 
@@ -471,8 +519,6 @@ rm /opt/expiresync/expiresync-state.db
 systemctl start expiresync
 ```
 
-下次运行会重新扫描所有过期文件并上传。
-
 ### Q: Ceph S3 报 `SignatureDoesNotMatch` 错误？
 
 检查：
@@ -480,27 +526,29 @@ systemctl start expiresync
 2. access_key / secret_key 是否正确
 3. endpoint 是否包含正确的端口号
 
+### Q: 大文件上传报 `request stream is not seekable`？
+
+v1.5 已修复此问题（使用 `io.SectionReader` 替代 `io.LimitReader`）。请升级到最新版本。
+
+### Q: Web UI 的 Logs 页面没有日志？
+
+确认使用的是 v1.5 版本。旧版本（v1.4）存在日志流未正确接入 SSE 的 bug，v1.5 已修复。
+
 ### Q: 如何查看当前有多少文件已备份？
 
+**通过 Web UI：** Dashboard 页面直接显示 Backed Up 数量。
+
+**通过命令行：**
+
 ```bash
-# 安装 sqlite3 工具（如果没有）
-apt install sqlite3
-
-# 查看总记录数
 sqlite3 /opt/expiresync/expiresync-state.db "SELECT COUNT(*) FROM backup_records;"
-
-# 查看最近备份的文件
-sqlite3 /opt/expiresync/expiresync-state.db \
-  "SELECT source_path, datetime(backed_at, 'unixepoch') FROM backup_records ORDER BY backed_at DESC LIMIT 10;"
-
-# 查看已删除源文件的记录
-sqlite3 /opt/expiresync/expiresync-state.db \
-  "SELECT COUNT(*) FROM backup_records WHERE deleted = 1;"
 ```
 
-### Q: 文件正在被写入时会不会被错误地备份？
+### Q: `-web` 模式启动后会立即执行备份任务吗？
 
-程序在获取文件信息（stat）后上传，如果上传过程中文件内容发生变化，完整性校验（MD5 比对）可能失败，该文件会被标记为 failed，下次运行时重新处理。
+不会。启动后只注册 cron 调度，等到计划时间才执行。如需立即执行：
+- Web 界面点击 "Run Now" 按钮
+- 或先用 `-run-once` 跑一次
 
 ### Q: 性能调优建议？
 
@@ -513,13 +561,16 @@ sqlite3 /opt/expiresync/expiresync-state.db \
 
 ---
 
-## 8. 版本历史
+## 9. 版本历史
 
 | 版本 | 发布日期 | 主要变更 |
 |------|----------|---------|
-| v1.0 | 2026-06-24 | 初始版本：S3+TOS 双后端、分片上传修复、传输进度日志、time_field 支持 |
+| v1.0 | 2026-06-24 | 初始版本：S3+TOS 双后端、传输进度日志、time_field 支持 |
 | v1.1 | 2026-06-24 | 新增 dry-run 模式 |
-| v1.2 | 2026-06-24 | dry-run 结果始终打印到终端 stdout |
+| v1.2 | 2026-06-24 | dry-run 结果打印到终端 stdout |
+| v1.3 | 2026-06-24 | 项目重命名为 expireSync |
+| v1.4 | 2026-06-25 | 内嵌 Web UI（Dashboard、文件列表、配置、日志） |
+| v1.5 | 2026-06-25 | 修复 Web Logs 页面无日志、cron 5 字段兼容、S3 大文件上传、Ctrl+C 超时退出 |
 
 ---
 
@@ -528,8 +579,8 @@ sqlite3 /opt/expiresync/expiresync-state.db \
 ```bash
 # ── 一键部署（在 ECS 上执行） ──────────────────────────────────
 mkdir -p /opt/expiresync && cd /opt/expiresync
-tar -xzf /tmp/expiresync-deploy-v1.2.tar.gz
-mv expiresync-linux-v1.2 expiresync && chmod +x expiresync
+tar -xzf /tmp/expiresync-deploy-v1.5.tar.gz
+mv expiresync-linux-v1.5 expiresync && chmod +x expiresync
 
 # 编写配置（参考 4.1 节）
 vi config.yaml
@@ -540,10 +591,13 @@ vi config.yaml
 # 试运行
 ./expiresync -config config.yaml -run-once
 
-# 安装为服务
+# 启动 Web 模式（前台，测试用）
+./expiresync -config config.yaml -web :8080
+
+# 安装为 systemd 服务（含 Web UI）
 cp deploy/systemd/expiresync.service /etc/systemd/system/
 sed -i 's|/usr/local/bin/expiresync|/opt/expiresync/expiresync|' /etc/systemd/system/expiresync.service
-sed -i 's|-config /etc/expiresync/config.yaml|-config /opt/expiresync/config.yaml|' /etc/systemd/system/expiresync.service
+sed -i 's|-config /etc/expiresync/config.yaml|-config /opt/expiresync/config.yaml -web :8080|' /etc/systemd/system/expiresync.service
 sed -i 's|WorkingDirectory=.*|WorkingDirectory=/opt/expiresync|' /etc/systemd/system/expiresync.service
 sed -i '/EnvironmentFile/d' /etc/systemd/system/expiresync.service
 systemctl daemon-reload && systemctl enable --now expiresync
@@ -551,4 +605,7 @@ systemctl daemon-reload && systemctl enable --now expiresync
 # 查看状态
 systemctl status expiresync
 journalctl -u expiresync -f
+
+# 浏览器访问
+# http://<ECS_IP>:8080
 ```
