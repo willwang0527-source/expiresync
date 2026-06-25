@@ -29,14 +29,18 @@ type Stats struct {
 	Skipped  atomic.Int64
 }
 
+// ProgressFunc is called by the uploader to report current transfer status.
+type ProgressFunc func(file string, size int64, partsDone, partsTotal int, percent, speedMBps float64)
+
 // Uploader consumes FileTask values from a channel and uploads them via the
 // ObjectStorage interface.
 type Uploader struct {
-	store   storage.ObjectStorage
-	stateDB *state.DB
-	cfg     uploaderConfig
-	logger  *slog.Logger
-	Stats   Stats
+	store      storage.ObjectStorage
+	stateDB    *state.DB
+	cfg        uploaderConfig
+	logger     *slog.Logger
+	Stats      Stats
+	OnProgress ProgressFunc
 }
 
 type uploaderConfig struct {
@@ -94,6 +98,11 @@ func (u *Uploader) process(ctx context.Context, task scanner.FileTask) {
 
 	log.Info("uploader: uploading")
 
+	// Report progress start.
+	if u.OnProgress != nil {
+		u.OnProgress(task.SourcePath, task.Info.Size(), 0, 0, 0, 0)
+	}
+
 	// Upload with retry.
 	etag, err := u.uploadWithRetry(ctx, task, key, log)
 	if err != nil {
@@ -123,6 +132,11 @@ func (u *Uploader) process(ctx context.Context, task scanner.FileTask) {
 
 	u.Stats.Uploaded.Add(1)
 	u.Stats.Bytes.Add(task.Info.Size())
+
+	// Clear progress after successful upload.
+	if u.OnProgress != nil {
+		u.OnProgress(task.SourcePath, task.Info.Size(), 1, 1, 100, 0)
+	}
 
 	// Persist backup state.
 	record := state.Record{

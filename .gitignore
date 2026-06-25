@@ -1,5 +1,5 @@
 # Binaries
-expiresync
+/expiresync
 expiresync-linux*
 expiresync-darwin*
 *.tar.gz

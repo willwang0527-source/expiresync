@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>expireSync</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <header>
+        <h1>expireSync</h1>
+        <nav>
+            <a href="#" class="tab active" data-tab="dashboard">Dashboard</a>
+            <a href="#" class="tab" data-tab="files">Files</a>
+            <a href="#" class="tab" data-tab="config">Config</a>
+            <a href="#" class="tab" data-tab="logs">Logs</a>
+        </nav>
+        <span id="status-badge" class="badge">idle</span>
+    </header>
+
+    <main>
+        <!-- Dashboard -->
+        <section id="dashboard" class="page active">
+            <div class="cards">
+                <div class="card">
+                    <div class="card-label">Backed Up</div>
+                    <div class="card-value" id="stat-backed">-</div>
+                </div>
+                <div class="card">
+                    <div class="card-label">Deleted</div>
+                    <div class="card-value" id="stat-deleted">-</div>
+                </div>
+                <div class="card">
+                    <div class="card-label">Last Run</div>
+                    <div class="card-value" id="stat-lastrun">-</div>
+                </div>
+                <div class="card">
+                    <div class="card-label">Duration</div>
+                    <div class="card-value" id="stat-duration">-</div>
+                </div>
+            </div>
+
+            <div class="progress-section" id="progress-section" style="display:none;">
+                <h3>Current Transfer</h3>
+                <div id="progress-file"></div>
+                <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+                <div id="progress-detail"></div>
+            </div>
+
+            <div class="actions">
+                <button id="btn-run" class="btn btn-primary" onclick="triggerRun()">&#9654; Run Now</button>
+                <button id="btn-stop" class="btn btn-danger" onclick="triggerStop()" disabled>&#9632; Stop</button>
+                <button id="btn-dryrun" class="btn btn-secondary" onclick="triggerDryRun()">&#128065; Dry-Run</button>
+                <button id="btn-pause" class="btn btn-warning" onclick="triggerPause()">&#9208; Pause Schedule</button>
+            </div>
+
+            <div id="last-run-detail"></div>
+        </section>
+
+        <!-- Files -->
+        <section id="files" class="page">
+            <h2>Backup Records</h2>
+            <div id="files-table-wrap">
+                <table id="files-table">
+                    <thead>
+                        <tr>
+                            <th>Source Path</th>
+                            <th>Object Key</th>
+                            <th>Size</th>
+                            <th>Backed At</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="files-body"></tbody>
+                </table>
+            </div>
+            <div class="pagination">
+                <button onclick="filesPage(-1)">&laquo; Prev</button>
+                <span id="files-page-info">Page 1</span>
+                <button onclick="filesPage(1)">Next &raquo;</button>
+            </div>
+        </section>
+
+        <!-- Config -->
+        <section id="config" class="page">
+            <h2>Configuration</h2>
+            <pre id="config-content">Loading...</pre>
+        </section>
+
+        <!-- Logs -->
+        <section id="logs" class="page">
+            <h2>Live Logs</h2>
+            <div class="log-controls">
+                <label><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+                <button onclick="clearLogs()">Clear</button>
+            </div>
+            <div id="log-container" class="log-container"></div>
+        </section>
+    </main>
+
+    <script src="/app.js"></script>
+</body>
+</html>

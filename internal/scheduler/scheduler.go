@@ -18,10 +18,13 @@ type Scheduler struct {
 
 // New creates a new Scheduler. The cron instance uses the standard 5-field
 // expression format (minute hour dom month dow) plus the robfig extensions
-// such as "@every 1h" and "@daily".
+// such as "@every 1h" and "@daily". 6-field expressions (with seconds) are
+// also supported.
 func New(logger *slog.Logger) *Scheduler {
 	c := cron.New(
-		cron.WithSeconds(), // enable optional 6-field expressions
+		cron.WithParser(cron.NewParser(
+			cron.SecondOptional|cron.Minute|cron.Hour|cron.Dom|cron.Month|cron.Dow|cron.Descriptor,
+		)),
 		cron.WithLogger(cron.VerbosePrintfLogger(&cronLogger{logger: logger})),
 	)
 	return &Scheduler{cron: c, logger: logger}

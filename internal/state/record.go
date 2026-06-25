@@ -111,3 +111,52 @@ func boolToInt(b bool) int {
 	}
 	return 0
 }
+
+// CountRecords returns the total backed-up count and deleted count.
+func (d *DB) CountRecords() (backedUp, deleted int64, err error) {
+	err = d.db.QueryRow(`SELECT COUNT(*) FROM backup_records`).Scan(&backedUp)
+	if err != nil {
+		return
+	}
+	err = d.db.QueryRow(`SELECT COUNT(*) FROM backup_records WHERE deleted = 1`).Scan(&deleted)
+	return
+}
+
+// ListRecord is a JSON-friendly record for API responses.
+type ListRecord struct {
+	SourcePath string `json:"source_path"`
+	TOSKey     string `json:"tos_key"`
+	FileSize   int64  `json:"file_size"`
+	Mtime      int64  `json:"mtime"`
+	BackedAt   int64  `json:"backed_at"`
+	Deleted    bool   `json:"deleted"`
+}
+
+// ListRecords returns paginated backup records ordered by backed_at desc.
+func (d *DB) ListRecords(offset, limit int) ([]ListRecord, int, error) {
+	var total int
+	if err := d.db.QueryRow(`SELECT COUNT(*) FROM backup_records`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := d.db.Query(`
+		SELECT source_path, tos_key, file_size, mtime, backed_at, deleted
+		FROM backup_records ORDER BY backed_at DESC LIMIT ? OFFSET ?
+	`, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var records []ListRecord
+	for rows.Next() {
+		var r ListRecord
+		var del int
+		if err := rows.Scan(&r.SourcePath, &r.TOSKey, &r.FileSize, &r.Mtime, &r.BackedAt, &del); err != nil {
+			return nil, 0, err
+		}
+		r.Deleted = del != 0
+		records = append(records, r)
+	}
+	return records, total, rows.Err()
+}

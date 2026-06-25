@@ -16,16 +16,50 @@ import (
 	"github.com/expiresync/internal/uploader"
 )
 
-// Engine orchestrates a single backup run: scan → queue → upload.
+// Status represents the current engine state.
+type Status string
+
+const (
+	StatusIdle    Status = "idle"
+	StatusRunning Status = "running"
+	StatusPaused  Status = "paused"
+)
+
+// Progress holds real-time info about the current task.
+type Progress struct {
+	CurrentFile string  `json:"current_file"`
+	FileSize    int64   `json:"file_size"`
+	PartsDone   int     `json:"parts_done"`
+	PartsTotal  int     `json:"parts_total"`
+	Percent     float64 `json:"percent"`
+	SpeedMBps   float64 `json:"speed_mbps"`
+}
+
+// RunResult holds the outcome of a completed run.
+type RunResult struct {
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+	Duration  string    `json:"duration"`
+	Uploaded  int64     `json:"uploaded_files"`
+	Bytes     int64     `json:"uploaded_bytes"`
+	Deleted   int64     `json:"deleted_files"`
+	Failed    int64     `json:"failed_files"`
+	Skipped   int64     `json:"skipped_files"`
+}
+
+// Engine orchestrates backup runs: scan → queue → upload.
 type Engine struct {
 	cfg     *config.Config
 	store   storage.ObjectStorage
 	stateDB *state.DB
 	logger  *slog.Logger
 
-	// mu guards running to prevent overlapping executions.
-	mu      sync.Mutex
-	running bool
+	mu       sync.Mutex
+	status   Status
+	cancel   context.CancelFunc // cancels the current run
+	paused   bool
+	progress *Progress
+	lastRun  *RunResult
 }
 
 // New creates an Engine with the given dependencies.
@@ -40,25 +74,102 @@ func New(
 		store:   store,
 		stateDB: stateDB,
 		logger:  logger,
+		status:  StatusIdle,
 	}
 }
 
-// Run executes one complete backup cycle. If a previous run is still in
-// progress it logs a warning and returns immediately (no overlap).
-func (e *Engine) Run(ctx context.Context) {
-	// Guard against overlapping runs (e.g. slow scan + frequent schedule).
+// GetStatus returns the current engine status.
+func (e *Engine) GetStatus() Status {
 	e.mu.Lock()
-	if e.running {
+	defer e.mu.Unlock()
+	if e.paused {
+		return StatusPaused
+	}
+	return e.status
+}
+
+// GetProgress returns the current transfer progress (nil if idle).
+func (e *Engine) GetProgress() *Progress {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.progress == nil {
+		return nil
+	}
+	p := *e.progress
+	return &p
+}
+
+// GetLastRun returns the result of the most recent completed run.
+func (e *Engine) GetLastRun() *RunResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastRun
+}
+
+// IsPaused returns whether scheduling is paused.
+func (e *Engine) IsPaused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.paused
+}
+
+// SetPaused sets the paused state.
+func (e *Engine) SetPaused(p bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.paused = p
+}
+
+// Stop cancels the currently running task (if any).
+func (e *Engine) Stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cancel != nil {
+		e.cancel()
+	}
+}
+
+// SetProgress updates the current transfer progress (called by uploader).
+func (e *Engine) SetProgress(p *Progress) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.progress = p
+}
+
+// GetConfig returns the current config.
+func (e *Engine) GetConfig() *config.Config {
+	return e.cfg
+}
+
+// GetStateDB returns the state database.
+func (e *Engine) GetStateDB() *state.DB {
+	return e.stateDB
+}
+
+// Run executes one complete backup cycle. If already running, returns immediately.
+func (e *Engine) Run(ctx context.Context) {
+	e.mu.Lock()
+	if e.status == StatusRunning {
 		e.mu.Unlock()
-		e.logger.Warn("engine: previous run still in progress, skipping this trigger")
+		e.logger.Warn("engine: previous run still in progress, skipping")
 		return
 	}
-	e.running = true
+	if e.paused {
+		e.mu.Unlock()
+		e.logger.Info("engine: scheduling is paused, skipping trigger")
+		return
+	}
+	e.status = StatusRunning
+	runCtx, cancel := context.WithCancel(ctx)
+	e.cancel = cancel
 	e.mu.Unlock()
 
 	defer func() {
+		cancel()
 		e.mu.Lock()
-		e.running = false
+		e.status = StatusIdle
+		e.cancel = nil
+		e.progress = nil
 		e.mu.Unlock()
 	}()
 
@@ -66,23 +177,26 @@ func (e *Engine) Run(ctx context.Context) {
 	e.logger.Info("engine: run started")
 
 	scanCfg := e.cfg.Scan
-
-	// Build the bounded file task queue that decouples scanner from uploader.
 	queueSize := scanCfg.QueueSize
 	if queueSize <= 0 {
 		queueSize = 1000
 	}
 	fileQueue := make(chan scanner.FileTask, queueSize)
 
-	// Prepare the uploader worker pool.
-	up := uploader.New(
-		e.store,
-		e.stateDB,
-		scanCfg.UploadConcurrency,
-		e.logger,
-	)
+	up := uploader.New(e.store, e.stateDB, scanCfg.UploadConcurrency, e.logger)
 
-	// Build the state checker for incremental mode.
+	// Wire progress reporting for the Web UI.
+	up.OnProgress = func(file string, size int64, partsDone, partsTotal int, percent, speedMBps float64) {
+		e.SetProgress(&Progress{
+			CurrentFile: file,
+			FileSize:    size,
+			PartsDone:   partsDone,
+			PartsTotal:  partsTotal,
+			Percent:     percent,
+			SpeedMBps:   speedMBps,
+		})
+	}
+
 	var stateChecker scanner.StateChecker
 	if scanCfg.Incremental {
 		stateChecker = func(sourcePath string, info fs.FileInfo) (bool, error) {
@@ -90,40 +204,86 @@ func (e *Engine) Run(ctx context.Context) {
 		}
 	}
 
-	// Run scanner and uploader concurrently.
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Scanner goroutine.
 	go func() {
 		defer wg.Done()
 		defer close(fileQueue)
-
 		sc := scanner.New(scanCfg, e.logger)
-		sc.Scan(ctx, e.cfg.Directories, fileQueue, stateChecker)
+		sc.Scan(runCtx, e.cfg.Directories, fileQueue, stateChecker)
 	}()
 
-	// Uploader goroutine.
 	go func() {
 		defer wg.Done()
-		up.Run(ctx, fileQueue)
+		up.Run(runCtx, fileQueue)
 	}()
 
 	wg.Wait()
 
-	stats := fromUploader(start, &up.Stats)
-	stats.log(e.logger)
+	result := &RunResult{
+		StartTime: start,
+		EndTime:   time.Now(),
+		Duration:  time.Since(start).Round(time.Second).String(),
+		Uploaded:  up.Stats.Uploaded.Load(),
+		Bytes:     up.Stats.Bytes.Load(),
+		Deleted:   up.Stats.Deleted.Load(),
+		Failed:    up.Stats.Failed.Load(),
+		Skipped:   up.Stats.Skipped.Load(),
+	}
+
+	e.mu.Lock()
+	e.lastRun = result
+	e.mu.Unlock()
+
+	e.logger.Info("engine: run completed",
+		slog.String("duration", result.Duration),
+		slog.Int64("uploaded_files", result.Uploaded),
+		slog.Int64("uploaded_bytes", result.Bytes),
+		slog.Int64("deleted_files", result.Deleted),
+		slog.Int64("failed_files", result.Failed),
+		slog.Int64("skipped_files", result.Skipped),
+	)
 }
 
-// DryRun performs a scan-only pass, listing all files that would be backed up
-// without actually uploading or deleting anything.
-// Results are always printed to stdout regardless of the logging.output config.
-func (e *Engine) DryRun(ctx context.Context) {
+// DryRun performs a scan-only pass and prints results to stdout (CLI mode).
+func (e *Engine) DryRun(ctx context.Context) []DryRunFile {
+	files := e.DryRunQuiet(ctx)
+
+	// Print to stdout for CLI users.
+	fmt.Fprintln(os.Stdout, "")
+	fmt.Fprintln(os.Stdout, "[dry-run] Scanning expired files...")
+	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
+	var totalBytes int64
+	var totalDelete int64
+	for _, f := range files {
+		delMark := ""
+		if f.WillDelete {
+			delMark = " [will delete]"
+			totalDelete++
+		}
+		fmt.Fprintf(os.Stdout, "  %-60s %10s  mtime=%s%s\n",
+			f.Path, f.SizeHuman, f.Mtime.Format("2006-01-02"), delMark)
+		totalBytes += f.Size
+	}
+	fmt.Fprintln(os.Stdout, "")
+	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
+	fmt.Fprintf(os.Stdout, "[dry-run] Total files:       %d\n", len(files))
+	fmt.Fprintf(os.Stdout, "[dry-run] Total size:        %s\n", humanSize(totalBytes))
+	fmt.Fprintf(os.Stdout, "[dry-run] Will delete:       %d\n", totalDelete)
+	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
+	fmt.Fprintln(os.Stdout, "")
+
+	return files
+}
+
+// DryRunQuiet performs a scan-only pass and returns results without printing
+// to stdout. Used by the Web API.
+func (e *Engine) DryRunQuiet(ctx context.Context) []DryRunFile {
 	e.logger.Info("[dry-run] starting scan")
 
 	scanCfg := e.cfg.Scan
 
-	// Build the state checker for incremental mode.
 	var stateChecker scanner.StateChecker
 	if scanCfg.Incremental {
 		stateChecker = func(sourcePath string, info fs.FileInfo) (bool, error) {
@@ -132,96 +292,41 @@ func (e *Engine) DryRun(ctx context.Context) {
 	}
 
 	fileQueue := make(chan scanner.FileTask, scanCfg.QueueSize)
+	var files []DryRunFile
 
-	// Track per-directory stats.
-	type dirStats struct {
-		count       int64
-		bytes       int64
-		deleteCount int64
-	}
-	dirMap := make(map[string]*dirStats)
-
-	var totalFiles int64
-	var totalBytes int64
-	var totalDelete int64
-
-	// Run scanner in a goroutine.
 	go func() {
 		sc := scanner.New(scanCfg, e.logger)
 		sc.Scan(ctx, e.cfg.Directories, fileQueue, stateChecker)
 		close(fileQueue)
 	}()
 
-	// Consume tasks and collect info.
-	fmt.Fprintln(os.Stdout, "")
-	fmt.Fprintln(os.Stdout, "[dry-run] Scanning expired files...")
-	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
-
 	for task := range fileQueue {
 		key := storage.BuildKey(task.DirConfig.Path, task.SourcePath, task.DirConfig.Prefix)
-
-		delMark := ""
-		if task.DirConfig.DeleteAfterBackup {
-			delMark = " [will delete]"
-		}
-
-		fmt.Fprintf(os.Stdout, "  %-60s %10s  mtime=%s%s\n",
-			task.SourcePath,
-			humanSize(task.Info.Size()),
-			task.Info.ModTime().Format("2006-01-02"),
-			delMark,
-		)
-
-		// Also write to log file for record keeping.
-		e.logger.Info("[dry-run] file",
-			slog.String("path", task.SourcePath),
-			slog.String("key", key),
-			slog.String("size", humanSize(task.Info.Size())),
-			slog.Time("mtime", task.Info.ModTime()),
-			slog.Bool("will_delete", task.DirConfig.DeleteAfterBackup),
-		)
-
-		totalFiles++
-		totalBytes += task.Info.Size()
-
-		ds, ok := dirMap[task.DirConfig.Path]
-		if !ok {
-			ds = &dirStats{}
-			dirMap[task.DirConfig.Path] = ds
-		}
-		ds.count++
-		ds.bytes += task.Info.Size()
-		if task.DirConfig.DeleteAfterBackup {
-			ds.deleteCount++
-			totalDelete++
-		}
+		files = append(files, DryRunFile{
+			Path:       task.SourcePath,
+			Key:        key,
+			Size:       task.Info.Size(),
+			SizeHuman:  humanSize(task.Info.Size()),
+			Mtime:      task.Info.ModTime(),
+			WillDelete: task.DirConfig.DeleteAfterBackup,
+			Directory:  task.DirConfig.Path,
+		})
 	}
 
-	// Print summary to stdout.
-	fmt.Fprintln(os.Stdout, "")
-	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
-	fmt.Fprintln(os.Stdout, "[dry-run] Summary per directory:")
-	for dir, ds := range dirMap {
-		fmt.Fprintf(os.Stdout, "  %-50s  files: %d  size: %s  will_delete: %d\n",
-			dir, ds.count, humanSize(ds.bytes), ds.deleteCount)
-	}
-	fmt.Fprintln(os.Stdout, "")
-	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
-	fmt.Fprintf(os.Stdout, "[dry-run] Total files:       %d\n", totalFiles)
-	fmt.Fprintf(os.Stdout, "[dry-run] Total size:        %s\n", humanSize(totalBytes))
-	fmt.Fprintf(os.Stdout, "[dry-run] Will delete:       %d\n", totalDelete)
-	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
-	fmt.Fprintln(os.Stdout, "")
-
-	// Also log totals.
-	e.logger.Info("[dry-run] totals",
-		slog.Int64("total_files", totalFiles),
-		slog.String("total_size", humanSize(totalBytes)),
-		slog.Int64("will_delete", totalDelete),
-	)
+	return files
 }
 
-// humanSize formats bytes into a human-readable string.
+// DryRunFile represents a single file in dry-run output.
+type DryRunFile struct {
+	Path       string    `json:"path"`
+	Key        string    `json:"key"`
+	Size       int64     `json:"size"`
+	SizeHuman  string    `json:"size_human"`
+	Mtime      time.Time `json:"mtime"`
+	WillDelete bool      `json:"will_delete"`
+	Directory  string    `json:"directory"`
+}
+
 func humanSize(bytes int64) string {
 	const (
 		KB = 1024

@@ -13,6 +13,15 @@ import (
 // global is the package-level logger instance, set once via Init.
 var global *slog.Logger
 
+// primaryWriter holds the initial writer so we can combine it with extra writers.
+var primaryWriter io.Writer
+
+// logLevel holds the configured level for reuse when rebuilding the handler.
+var logLevel slog.Level
+
+// logFormat holds "json" or "text".
+var logFormat string
+
 // Init creates and sets the global logger from the provided LoggingConfig.
 // It must be called before any other function in this package.
 func Init(cfg config.LoggingConfig) error {
@@ -26,19 +35,22 @@ func Init(cfg config.LoggingConfig) error {
 		return err
 	}
 
-	opts := &slog.HandlerOptions{Level: level}
+	primaryWriter = writer
+	logLevel = level
+	logFormat = strings.ToLower(cfg.Format)
 
-	var handler slog.Handler
-	switch strings.ToLower(cfg.Format) {
-	case "text":
-		handler = slog.NewTextHandler(writer, opts)
-	default: // "json" and anything else
-		handler = slog.NewJSONHandler(writer, opts)
-	}
-
-	global = slog.New(handler)
+	global = buildLogger(writer)
 	slog.SetDefault(global)
 	return nil
+}
+
+// AddWriter adds an additional io.Writer that receives all log output.
+// This is used to feed the Web UI's SSE log stream.
+// Must be called after Init.
+func AddWriter(extra io.Writer) {
+	combined := io.MultiWriter(primaryWriter, extra)
+	global = buildLogger(combined)
+	slog.SetDefault(global)
 }
 
 // Get returns the global logger. If Init has not been called, a default
@@ -48,6 +60,18 @@ func Get() *slog.Logger {
 		global = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	}
 	return global
+}
+
+func buildLogger(w io.Writer) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: logLevel}
+	var handler slog.Handler
+	switch logFormat {
+	case "text":
+		handler = slog.NewTextHandler(w, opts)
+	default:
+		handler = slog.NewJSONHandler(w, opts)
+	}
+	return slog.New(handler)
 }
 
 // parseLevel converts a string level name to slog.Level.
@@ -67,8 +91,6 @@ func parseLevel(s string) (slog.Level, error) {
 }
 
 // openOutput returns the io.Writer for the configured output destination.
-// "stdout" and "" both map to os.Stdout; any other value is treated as a
-// file path and opened (or created) in append mode.
 func openOutput(output string) (io.Writer, error) {
 	if output == "" || strings.ToLower(output) == "stdout" {
 		return os.Stdout, nil
