@@ -39,11 +39,35 @@ type StateChecker func(sourcePath string, info fs.FileInfo) (bool, error)
 type Scanner struct {
 	cfg    config.ScanConfig
 	logger *slog.Logger
+	seen   inodeSet
+}
+
+// inodeSet is a concurrent-safe set for deduplicating hard-linked files.
+type inodeSet struct {
+	mu sync.Mutex
+	m  map[fileID]struct{}
+}
+
+func (s *inodeSet) init() {
+	s.m = make(map[fileID]struct{})
+}
+
+// Add returns true if the id was newly added, false if already seen.
+func (s *inodeSet) Add(id fileID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.m[id]; exists {
+		return false
+	}
+	s.m[id] = struct{}{}
+	return true
 }
 
 // New creates a new Scanner.
 func New(cfg config.ScanConfig, logger *slog.Logger) *Scanner {
-	return &Scanner{cfg: cfg, logger: logger}
+	sc := &Scanner{cfg: cfg, logger: logger}
+	sc.seen.init()
+	return sc
 }
 
 // Scan starts the concurrent directory traversal for all configured directories
@@ -61,39 +85,36 @@ func (s *Scanner) Scan(
 		concurrency = 8
 	}
 
-	// dirQueue feeds directories to worker goroutines.
-	// Buffer size = concurrency * 4 to keep workers busy without unbounded growth.
-	dirQueue := make(chan dirJob, concurrency*4)
+	// Use an unbounded job queue to prevent deadlock when many subdirectories
+	// are discovered simultaneously by worker goroutines.
+	jobs := newJobQueue()
 
-	// wg tracks pending jobs (both in-flight and queued).
-	var wg sync.WaitGroup
-
-	// Seed the queue with the configured root directories.
+	// Seed with configured root directories.
 	for _, d := range dirs {
-		wg.Add(1)
-		dirQueue <- dirJob{path: d.Path, depth: 0, dirConfig: d}
+		jobs.Push(dirJob{path: d.Path, depth: 0, dirConfig: d})
 	}
 
 	// Start worker pool.
-	var workerWg sync.WaitGroup
-	workerWg.Add(concurrency)
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
 	for i := 0; i < concurrency; i++ {
 		go func() {
-			defer workerWg.Done()
-			for job := range dirQueue {
-				s.processDir(ctx, job, dirQueue, &wg, out, stateChecker)
-				wg.Done()
+			defer wg.Done()
+			for {
+				job, ok := jobs.Pop(ctx)
+				if !ok {
+					return // queue closed or context cancelled
+				}
+				s.processDir(ctx, job, jobs, out, stateChecker)
+				jobs.Done()
 			}
 		}()
 	}
 
-	// Close dirQueue once all jobs are drained, then wait for workers to exit.
-	go func() {
-		wg.Wait()
-		close(dirQueue)
-	}()
-
-	workerWg.Wait()
+	// Wait for all jobs to complete, then signal workers to stop.
+	jobs.Wait()
+	jobs.Close()
+	wg.Wait()
 }
 
 // processDir reads one directory, enqueues sub-directories, and sends expired
@@ -101,8 +122,7 @@ func (s *Scanner) Scan(
 func (s *Scanner) processDir(
 	ctx context.Context,
 	job dirJob,
-	dirQueue chan<- dirJob,
-	wg *sync.WaitGroup,
+	jobs *jobQueue,
 	out chan<- FileTask,
 	stateChecker StateChecker,
 ) {
@@ -141,12 +161,11 @@ func (s *Scanner) processDir(
 			}
 
 			subPath := filepath.Join(job.path, name)
-			wg.Add(1)
-			dirQueue <- dirJob{
+			jobs.Push(dirJob{
 				path:      subPath,
 				depth:     job.depth + 1,
 				dirConfig: job.dirConfig,
-			}
+			})
 			continue
 		}
 
@@ -167,6 +186,16 @@ func (s *Scanner) processDir(
 				slog.String("error", err.Error()),
 			)
 			continue
+		}
+
+		// Deduplicate hard-linked files by inode.
+		if id, ok := getFileID(info); ok {
+			if !s.seen.Add(id) {
+				s.logger.Debug("scanner: skipping hardlink duplicate",
+					slog.String("file", filepath.Join(job.path, name)),
+				)
+				continue
+			}
 		}
 
 		// Skip files that have not yet expired.
@@ -196,14 +225,110 @@ func (s *Scanner) processDir(
 
 		s.logger.Debug("scanner: queued expired file",
 			slog.String("file", absPath),
-			slog.Time("mtime", info.ModTime()),
 			slog.Int64("size", info.Size()),
 		)
 
-		out <- FileTask{
+		// Send to output channel. Use select to respect ctx cancellation
+		// and avoid blocking indefinitely if the consumer is gone.
+		select {
+		case out <- FileTask{
 			SourcePath: absPath,
 			Info:       info,
 			DirConfig:  job.dirConfig,
+		}:
+		case <-ctx.Done():
+			return
 		}
 	}
+}
+
+// ── jobQueue: unbounded, concurrency-safe work queue ──────────────────────────
+
+type jobQueue struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	jobs    []dirJob
+	pending int // jobs pushed but not yet Done()
+	closed  bool
+}
+
+func newJobQueue() *jobQueue {
+	jq := &jobQueue{}
+	jq.cond = sync.NewCond(&jq.mu)
+	return jq
+}
+
+// Push adds a job to the queue.
+func (q *jobQueue) Push(j dirJob) {
+	q.mu.Lock()
+	q.jobs = append(q.jobs, j)
+	q.pending++
+	q.mu.Unlock()
+	q.cond.Signal()
+}
+
+// Pop blocks until a job is available or the queue is closed/ctx cancelled.
+// Returns (job, true) on success, or (zero, false) if done.
+func (q *jobQueue) Pop(ctx context.Context) (dirJob, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for len(q.jobs) == 0 && !q.closed {
+		// Check context before waiting.
+		if ctx.Err() != nil {
+			return dirJob{}, false
+		}
+		// Use a goroutine to wake us on ctx cancellation.
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				q.cond.Broadcast()
+			case <-done:
+			}
+		}()
+		q.cond.Wait()
+		close(done)
+	}
+
+	if q.closed || ctx.Err() != nil {
+		if len(q.jobs) == 0 {
+			return dirJob{}, false
+		}
+	}
+
+	if len(q.jobs) == 0 {
+		return dirJob{}, false
+	}
+
+	j := q.jobs[0]
+	q.jobs = q.jobs[1:]
+	return j, true
+}
+
+// Done marks one job as completed.
+func (q *jobQueue) Done() {
+	q.mu.Lock()
+	q.pending--
+	if q.pending == 0 {
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+// Wait blocks until all pending jobs are done.
+func (q *jobQueue) Wait() {
+	q.mu.Lock()
+	for q.pending > 0 {
+		q.cond.Wait()
+	}
+	q.mu.Unlock()
+}
+
+// Close signals all waiting Pop calls to return false.
+func (q *jobQueue) Close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.cond.Broadcast()
 }

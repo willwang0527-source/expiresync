@@ -247,29 +247,116 @@ func (e *Engine) Run(ctx context.Context) {
 }
 
 // DryRun performs a scan-only pass and prints results to stdout (CLI mode).
+// Shows real-time progress during scanning.
+// If more than 100 files are found, saves results to a CSV file.
 func (e *Engine) DryRun(ctx context.Context) []DryRunFile {
-	files := e.DryRunQuiet(ctx)
+	e.logger.Info("[dry-run] starting scan")
 
-	// Print to stdout for CLI users.
-	fmt.Fprintln(os.Stdout, "")
-	fmt.Fprintln(os.Stdout, "[dry-run] Scanning expired files...")
-	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
+	scanCfg := e.cfg.Scan
+
+	var stateChecker scanner.StateChecker
+	if scanCfg.Incremental {
+		stateChecker = func(sourcePath string, info fs.FileInfo) (bool, error) {
+			return e.stateDB.NeedsBackup(sourcePath, info.ModTime())
+		}
+	}
+
+	fileQueue := make(chan scanner.FileTask, scanCfg.QueueSize)
+	var files []DryRunFile
 	var totalBytes int64
+
+	go func() {
+		sc := scanner.New(scanCfg, e.logger)
+		sc.Scan(ctx, e.cfg.Directories, fileQueue, stateChecker)
+		close(fileQueue)
+	}()
+
+	// Consume with real-time progress.
+	fmt.Fprintf(os.Stdout, "\r[dry-run] Scanning... 0 files found | 0 B")
+	var totalDisk int64
+	for {
+		select {
+		case task, ok := <-fileQueue:
+			if !ok {
+				goto done
+			}
+			key := storage.BuildKey(task.DirConfig.Path, task.SourcePath, task.DirConfig.Prefix)
+			timeField, _ := scanner.ParseTimeField(task.DirConfig.TimeField)
+			fileTime := scanner.GetFileTime(task.Info, timeField)
+			fieldName := string(timeField)
+			if fieldName == "" {
+				fieldName = "mtime"
+			}
+			f := DryRunFile{
+				Path:       task.SourcePath,
+				Key:        key,
+				Size:       task.Info.Size(),
+				SizeHuman:  humanSize(task.Info.Size()),
+				DiskUsage:  getDiskUsage(task.Info),
+				DiskHuman:  humanSize(getDiskUsage(task.Info)),
+				FileTime:   fileTime,
+				TimeField:  fieldName,
+				WillDelete: task.DirConfig.DeleteAfterBackup,
+				Directory:  task.DirConfig.Path,
+			}
+			files = append(files, f)
+			totalBytes += f.Size
+			totalDisk += f.DiskUsage
+			fmt.Fprintf(os.Stdout, "\r[dry-run] Scanning... %d files found | %s        ",
+				len(files), humanSize(totalBytes))
+		case <-ctx.Done():
+			// Ctrl+C: drain remaining and exit immediately.
+			fmt.Fprintf(os.Stdout, "\r[dry-run] Interrupted.                                        \n")
+			goto done
+		}
+	}
+done:
+	// Clear progress line.
+	fmt.Fprintf(os.Stdout, "\r%80s\r", "")
+
 	var totalDelete int64
 	for _, f := range files {
-		delMark := ""
 		if f.WillDelete {
-			delMark = " [will delete]"
 			totalDelete++
 		}
-		fmt.Fprintf(os.Stdout, "  %-60s %10s  mtime=%s%s\n",
-			f.Path, f.SizeHuman, f.Mtime.Format("2006-01-02"), delMark)
-		totalBytes += f.Size
 	}
-	fmt.Fprintln(os.Stdout, "")
+
+	const maxInlineFiles = 100
+
+	if len(files) <= maxInlineFiles {
+		// Print full list to terminal.
+		fmt.Fprintln(os.Stdout, "[dry-run] Scanning expired files...")
+		fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
+		for _, f := range files {
+			delMark := ""
+			if f.WillDelete {
+				delMark = " [will delete]"
+			}
+			fmt.Fprintf(os.Stdout, "  %-60s %10s  %s=%s%s\n",
+				f.Path, f.SizeHuman, f.TimeField, f.FileTime.Format("2006-01-02"), delMark)
+		}
+		fmt.Fprintln(os.Stdout, "")
+	} else {
+		// Save to CSV file(s), split at 100MB.
+		csvBase := fmt.Sprintf("expiresync-dryrun-%s.csv", time.Now().Format("20060102-150405"))
+		savedFiles, err := writeDryRunCSV(csvBase, files)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[dry-run] Warning: failed to write CSV: %v\n", err)
+		} else if len(savedFiles) == 1 {
+			fmt.Fprintf(os.Stdout, "[dry-run] %d files found. Full list saved to: ./%s\n", len(files), savedFiles[0])
+		} else {
+			fmt.Fprintf(os.Stdout, "[dry-run] %d files found. Full list saved to %d files:\n", len(files), len(savedFiles))
+			for _, name := range savedFiles {
+				fmt.Fprintf(os.Stdout, "          ./%s\n", name)
+			}
+		}
+		fmt.Fprintln(os.Stdout, "")
+	}
+
 	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
 	fmt.Fprintf(os.Stdout, "[dry-run] Total files:       %d\n", len(files))
-	fmt.Fprintf(os.Stdout, "[dry-run] Total size:        %s\n", humanSize(totalBytes))
+	fmt.Fprintf(os.Stdout, "[dry-run] Total size:        %s (logical)\n", humanSize(totalBytes))
+	fmt.Fprintf(os.Stdout, "[dry-run] Disk usage:        %s (actual blocks)\n", humanSize(totalDisk))
 	fmt.Fprintf(os.Stdout, "[dry-run] Will delete:       %d\n", totalDelete)
 	fmt.Fprintln(os.Stdout, "──────────────────────────────────────────────────────────────")
 	fmt.Fprintln(os.Stdout, "")
@@ -277,8 +364,82 @@ func (e *Engine) DryRun(ctx context.Context) []DryRunFile {
 	return files
 }
 
+// writeDryRunCSV writes the dry-run results to CSV file(s), splitting at maxCSVSize.
+// Returns the list of file names created.
+func writeDryRunCSV(baseName string, files []DryRunFile) ([]string, error) {
+	const maxCSVSize = 100 * 1024 * 1024 // 100 MB
+
+	header := "path,key,size_bytes,size_human,disk_usage_bytes,disk_human,time_field,time_value,will_delete,directory\n"
+
+	var (
+		createdFiles []string
+		partNum      = 1
+		currentSize  int64
+		currentFile  *os.File
+	)
+
+	openNext := func() error {
+		if currentFile != nil {
+			currentFile.Close()
+		}
+		name := baseName
+		if partNum > 1 || currentSize > 0 {
+			// Use part numbering: base-part001.csv, base-part002.csv
+			ext := ".csv"
+			base := baseName[:len(baseName)-len(ext)]
+			name = fmt.Sprintf("%s-part%03d%s", base, partNum, ext)
+		}
+		f, err := os.Create(name)
+		if err != nil {
+			return err
+		}
+		currentFile = f
+		createdFiles = append(createdFiles, name)
+		currentSize = int64(len(header))
+		f.WriteString(header)
+		partNum++
+		return nil
+	}
+
+	// Open first file.
+	if err := openNext(); err != nil {
+		return nil, err
+	}
+
+	for _, file := range files {
+		line := fmt.Sprintf("%s,%s,%d,%s,%d,%s,%s,%s,%t,%s\n",
+			file.Path, file.Key, file.Size, file.SizeHuman,
+			file.DiskUsage, file.DiskHuman,
+			file.TimeField, file.FileTime.Format("2006-01-02"),
+			file.WillDelete, file.Directory)
+
+		// Check if adding this line would exceed the limit.
+		if currentSize+int64(len(line)) > maxCSVSize {
+			if err := openNext(); err != nil {
+				currentFile.Close()
+				return createdFiles, err
+			}
+		}
+
+		currentFile.WriteString(line)
+		currentSize += int64(len(line))
+	}
+
+	if currentFile != nil {
+		currentFile.Close()
+	}
+
+	// If only one file was created, rename to the original baseName (no part suffix).
+	if len(createdFiles) == 1 && createdFiles[0] != baseName {
+		os.Rename(createdFiles[0], baseName)
+		createdFiles[0] = baseName
+	}
+
+	return createdFiles, nil
+}
+
 // DryRunQuiet performs a scan-only pass and returns results without printing
-// to stdout. Used by the Web API.
+// to stdout. Used by the Web API. Respects ctx cancellation.
 func (e *Engine) DryRunQuiet(ctx context.Context) []DryRunFile {
 	e.logger.Info("[dry-run] starting scan")
 
@@ -300,20 +461,35 @@ func (e *Engine) DryRunQuiet(ctx context.Context) []DryRunFile {
 		close(fileQueue)
 	}()
 
-	for task := range fileQueue {
-		key := storage.BuildKey(task.DirConfig.Path, task.SourcePath, task.DirConfig.Prefix)
-		files = append(files, DryRunFile{
-			Path:       task.SourcePath,
-			Key:        key,
-			Size:       task.Info.Size(),
-			SizeHuman:  humanSize(task.Info.Size()),
-			Mtime:      task.Info.ModTime(),
-			WillDelete: task.DirConfig.DeleteAfterBackup,
-			Directory:  task.DirConfig.Path,
-		})
+	for {
+		select {
+		case task, ok := <-fileQueue:
+			if !ok {
+				return files
+			}
+			key := storage.BuildKey(task.DirConfig.Path, task.SourcePath, task.DirConfig.Prefix)
+			timeField, _ := scanner.ParseTimeField(task.DirConfig.TimeField)
+			fileTime := scanner.GetFileTime(task.Info, timeField)
+			fieldName := string(timeField)
+			if fieldName == "" {
+				fieldName = "mtime"
+			}
+			files = append(files, DryRunFile{
+				Path:       task.SourcePath,
+				Key:        key,
+				Size:       task.Info.Size(),
+				SizeHuman:  humanSize(task.Info.Size()),
+				DiskUsage:  getDiskUsage(task.Info),
+				DiskHuman:  humanSize(getDiskUsage(task.Info)),
+				FileTime:   fileTime,
+				TimeField:  fieldName,
+				WillDelete: task.DirConfig.DeleteAfterBackup,
+				Directory:  task.DirConfig.Path,
+			})
+		case <-ctx.Done():
+			return files
+		}
 	}
-
-	return files
 }
 
 // DryRunFile represents a single file in dry-run output.
@@ -322,7 +498,10 @@ type DryRunFile struct {
 	Key        string    `json:"key"`
 	Size       int64     `json:"size"`
 	SizeHuman  string    `json:"size_human"`
-	Mtime      time.Time `json:"mtime"`
+	DiskUsage  int64     `json:"disk_usage"`
+	DiskHuman  string    `json:"disk_human"`
+	FileTime   time.Time `json:"file_time"`
+	TimeField  string    `json:"time_field"`
 	WillDelete bool      `json:"will_delete"`
 	Directory  string    `json:"directory"`
 }

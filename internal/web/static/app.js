@@ -121,7 +121,7 @@ function showDryRunResults(data) {
                 <td>${escHtml(f.path)}</td>
                 <td>${escHtml(f.key)}</td>
                 <td>${f.size_human}</td>
-                <td>${new Date(f.mtime).toLocaleDateString()}</td>
+                <td>${f.time_field}=${new Date(f.file_time).toLocaleDateString()}</td>
                 <td>${f.will_delete ? '🗑 Will Delete' : 'Keep'}</td>
             `;
             tbody.appendChild(tr);
