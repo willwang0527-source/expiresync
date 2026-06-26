@@ -6,10 +6,11 @@ A lightweight, high-performance tool that scans local file systems for expired f
 
 - **Multi-backend support** — Volcengine TOS and S3-compatible storage (Ceph RGW, MinIO, Aliyun OSS)
 - **Flexible expiry rules** — per-directory configuration with `mtime`, `atime`, or `ctime` as the time basis
-- **Concurrent scanning** — parallel directory traversal with configurable worker count
+- **Concurrent scanning** — parallel directory traversal with configurable worker count, hardlink deduplication
 - **Large file handling** — automatic multipart upload (32MB parts) with real-time progress logging
 - **Incremental mode** — SQLite-backed state tracking skips already-backed-up files
-- **Dry-run mode** — preview what would be backed up before committing
+- **Dry-run mode** — preview what would be backed up, with real-time scan progress and CSV export
+- **Web UI** — built-in dashboard with live progress, log streaming, and manual task control
 - **Backpressure control** — bounded queue between scanner and uploader prevents memory bloat
 - **Post-backup cleanup** — optionally delete source files after successful upload with integrity verification (MD5)
 - **Single binary** — statically compiled Go, no dependencies, deploy anywhere
@@ -18,8 +19,8 @@ A lightweight, high-performance tool that scans local file systems for expired f
 
 ```bash
 # 1. Download and extract
-tar -xzf expiresync-deploy-v1.3.tar.gz
-mv expiresync-linux-v1.3 expiresync
+tar -xzf expiresync-deploy-v1.5.tar.gz
+mv expiresync-linux-v1.5 expiresync
 chmod +x expiresync
 
 # 2. Create config file
@@ -32,7 +33,11 @@ cp configs/config.example.yaml config.yaml
 # 4. Run once
 ./expiresync -config config.yaml -run-once
 
-# 5. Run as a scheduled service
+# 5. Run with Web UI
+./expiresync -config config.yaml -web :8080
+# Open http://<server>:8080 in browser
+
+# 6. Run as a scheduled service (no web)
 ./expiresync -config config.yaml
 ```
 
@@ -143,19 +148,19 @@ List files that would be backed up without making any changes:
 ./expiresync -config config.yaml -dry-run
 ```
 
-Output:
+Output (real-time progress during scan, then summary):
 ```
-[dry-run] Scanning expired files...
-──────────────────────────────────────────────────────────────
-  /mnt/data/logs/app.log                                        15.2 MB  mtime=2025-12-20
-  /mnt/data/archive/model.tar.gz                                 5.46 GB  mtime=2026-01-20
+[dry-run] Scanning... 1247 files found | 156.3 GB
 
 ──────────────────────────────────────────────────────────────
-[dry-run] Total files:       48
-[dry-run] Total size:        7.0 GB
-[dry-run] Will delete:       45
+[dry-run] Total files:       1247
+[dry-run] Total size:        156.3 GB (logical)
+[dry-run] Disk usage:        142.8 GB (actual blocks)
+[dry-run] Will delete:       820
 ──────────────────────────────────────────────────────────────
 ```
+
+For large results (>100 files), a CSV file is saved automatically. Files >100MB are split.
 
 ### Run Once
 
@@ -165,7 +170,18 @@ Execute a single backup cycle and exit:
 ./expiresync -config config.yaml -run-once
 ```
 
-### Scheduled Mode
+### Web UI Mode
+
+Start with built-in web dashboard (includes cron scheduling):
+
+```bash
+./expiresync -config config.yaml -web :8080
+# Open http://<server>:8080
+```
+
+Features: live progress bar, log streaming, manual Run/Stop/Dry-Run buttons, file browser.
+
+### Scheduled Mode (CLI only)
 
 Run continuously, executing backups according to the cron schedule:
 
